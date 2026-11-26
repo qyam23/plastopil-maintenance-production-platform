@@ -50,7 +50,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const renderIdentity = () => {
     const known = identity?.reporter_name;
     reporterBar.hidden = !known;
-    identityPanel.hidden = Boolean(known && identity?.first_name && identity?.last_name && identity?.employee_department);
+    identityPanel.hidden = Boolean(known);
     if (known) {
       document.querySelector('#reporter-display').textContent = `מדווח: ${known}`;
       document.querySelector('#safety-reporter-name').textContent = known;
@@ -231,7 +231,7 @@ document.addEventListener('DOMContentLoaded', () => {
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (sending || !form.reportValidity()) return;
-    if (!identity?.first_name || !identity?.last_name || !identity?.employee_department || !identity?.phone) { openIdentity(); return; }
+    if (!identity?.reporter_name) { openIdentity(); return; }
     const pushActive = window.plastopilPushActive === true;
     if (!pushActive && !identity.contact_detail?.trim()) {
       openIdentity();
