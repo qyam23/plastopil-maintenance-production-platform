@@ -10,9 +10,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const identityPanel = document.querySelector('#identity-panel');
   const reporterBar = document.querySelector('#reporter-bar');
   const reporterName = document.querySelector('#reporter-name');
-  const reporterEmail = document.querySelector('#reporter-email');
   const deviceLabel = document.querySelector('#device-label');
   const contactDetail = document.querySelector('#contact-detail');
+  const lastName = document.querySelector('#last-name');
+  const department = document.querySelector('#employee-department');
+  const email = document.querySelector('#employee-email');
   const pushPanel = document.querySelector('#push-panel');
   const contactStatus = document.querySelector('#contact-status');
   const submitButton = form.querySelector('.upload-progress-button');
@@ -48,7 +50,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const renderIdentity = () => {
     const known = identity?.reporter_name;
     reporterBar.hidden = !known;
-    identityPanel.hidden = Boolean(known);
+    identityPanel.hidden = Boolean(known && identity?.first_name && identity?.last_name && identity?.employee_department);
     if (known) {
       document.querySelector('#reporter-display').textContent = `מדווח: ${known}`;
       document.querySelector('#safety-reporter-name').textContent = known;
@@ -57,26 +59,23 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   const openIdentity = () => {
-    reporterName.value = identity?.reporter_name || '';
-    reporterEmail.value = identity?.email || '';
+    reporterName.value = identity?.first_name || identity?.reporter_name || '';
+    lastName.value = identity?.last_name || '';
+    department.value = identity?.employee_department || '';
+    email.value = identity?.email || '';
     deviceLabel.value = identity?.device_label || '';
     contactDetail.value = identity?.contact_detail || '';
     identityPanel.hidden = false;
     reporterName.focus();
   };
 
-  const saveIdentity = async (name, label, contact, email = identity?.email || '') => {
+  const saveIdentity = async (name, label, contact, profile = identity || {}) => {
     const send = () => fetch('/api/reporter-devices', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({device_id: deviceId, reporter_name: name, device_label: label, contact_detail: contact, email}),
+      body: JSON.stringify({device_id: deviceId, reporter_name: name, device_label: label, contact_detail: contact, first_name: profile.first_name, last_name: profile.last_name, phone: profile.phone, employee_department: profile.employee_department, email: profile.email}),
     });
     let response = await send();
-    if (response.status === 403) {
-      deviceId = crypto.randomUUID ? crypto.randomUUID() : `device-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      document.querySelector('#device-id').value = deviceId;
-      response = await send();
-    }
     if (!response.ok) return false;
     identity = await response.json();
     localStorage.setItem('plastopil_reporter', JSON.stringify(identity));
@@ -96,8 +95,10 @@ document.addEventListener('DOMContentLoaded', () => {
   document.querySelector('#save-reporter').addEventListener('click', async () => {
     const name = reporterName.value.trim();
     reporterName.setCustomValidity(name.length < 2 ? 'יש להזין שם מלא' : '');
-    if (!reporterName.reportValidity() || !reporterEmail.reportValidity()) return;
-    if (!await saveIdentity(name, deviceLabel.value.trim(), contactDetail.value.trim(), reporterEmail.value.trim())) {
+    if (!reporterName.reportValidity()) return;
+    const profile = {first_name: name, last_name: lastName.value.trim(), employee_department: department.value.trim(), phone: contactDetail.value.trim(), email: email.value.trim()};
+    if (!profile.last_name || !profile.employee_department || profile.phone.replace(/\D/g, '').length < 8 || !email.reportValidity()) { alert('יש למלא שם מלא, מחלקה ומספר נייד תקין.'); return; }
+    if (!await saveIdentity(`${name} ${profile.last_name}`, deviceLabel.value.trim(), profile.phone, profile)) {
       alert('לא הצלחנו לשמור את פרטי המדווח. נסו שוב.');
     }
   });
@@ -230,7 +231,7 @@ document.addEventListener('DOMContentLoaded', () => {
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (sending || !form.reportValidity()) return;
-    if (!identity?.reporter_name) { openIdentity(); return; }
+    if (!identity?.first_name || !identity?.last_name || !identity?.employee_department || !identity?.phone) { openIdentity(); return; }
     const pushActive = window.plastopilPushActive === true;
     if (!pushActive && !identity.contact_detail?.trim()) {
       openIdentity();

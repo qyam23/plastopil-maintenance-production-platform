@@ -42,27 +42,37 @@ def has_subscription(device_id):
 
 def notify_reporter(report, title, body):
     """Best-effort Web Push; a failed subscription must not block workflow."""
-    if not push_enabled() or not report or not report["reporter_id"]:
+    if not report or not report["reporter_id"]:
+        return 0
+    return notify_device(report["reporter_id"], title, body,
+                         f"/report/{report['id']}?token={report['public_token']}", f"report-{report['id']}")
+
+
+def notify_device(device_id, title, body, url, tag):
+    if not push_enabled():
         return 0
     with connection() as conn:
-        row = conn.execute("SELECT subscription_json FROM push_subscriptions WHERE device_id = ?", (report["reporter_id"],)).fetchone()
+        row = conn.execute("SELECT subscription_json FROM push_subscriptions WHERE device_id = ?", (device_id,)).fetchone()
     if not row:
         return 0
     payload = json.dumps({
         "title": title,
         "body": body,
-        "url": f"/report/{report['id']}?token={report['public_token']}",
-        "tag": f"report-{report['id']}",
+        "url": url,
+        "tag": tag,
     })
     try:
         webpush(
             subscription_info=json.loads(row["subscription_json"]), data=payload,
             vapid_private_key=os.environ["VAPID_PRIVATE_KEY"],
-            vapid_claims={"sub": os.environ["VAPID_SUBJECT"]},
+            vapid_claims={"sub": os.environ["VAPID_SUBJECT"]}, timeout=4,
         )
         return 1
-    except (WebPushException, RequestException, ValueError, KeyError, json.JSONDecodeError):
-        logging.warning("Push delivery failed for report %s; removing stale subscription", report["id"])
-        with connection() as conn:
-            conn.execute("DELETE FROM push_subscriptions WHERE device_id = ?", (report["reporter_id"],))
+    except (WebPushException, RequestException, ValueError, KeyError, json.JSONDecodeError) as error:
+        response = getattr(error, "response", None)
+        if response is not None and response.status_code in (404, 410):
+            with connection() as conn:
+                conn.execute("DELETE FROM push_subscriptions WHERE device_id = ? AND subscription_json = ?",
+                             (device_id, row["subscription_json"]))
+        logging.warning("Web Push delivery failed")
         return 0

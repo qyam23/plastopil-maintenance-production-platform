@@ -212,6 +212,30 @@ def init_db():
     with connection() as conn:
         for statement in POSTGRES_SCHEMA if conn.dialect == "postgres" else SQLITE_SCHEMA:
             conn.execute(statement)
+        conn.execute("""CREATE TABLE IF NOT EXISTS sensor_pilot_status (
+            report_id INTEGER PRIMARY KEY REFERENCES reports(id) ON DELETE CASCADE,
+            updated_at TEXT NOT NULL,
+            payload TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS sensor_pilot_samples (
+            report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+            sample_at TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (report_id, sample_at)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS sensor_pilot_recipient (
+            id INTEGER PRIMARY KEY, phone TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS sensor_pilot_impacts (
+            event_id TEXT PRIMARY KEY,
+            device_id TEXT NOT NULL REFERENCES reporter_devices(device_id),
+            report_id INTEGER REFERENCES reports(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL
+        )""")
+        if conn.dialect == "sqlite":
+            _ensure_sqlite_column(conn, "sensor_pilot_impacts", "event_kind", "TEXT NOT NULL DEFAULT 'impact'")
+        else:
+            conn.execute("ALTER TABLE sensor_pilot_impacts ADD COLUMN IF NOT EXISTS event_kind TEXT NOT NULL DEFAULT 'impact'")
         for statement in (
             "CREATE INDEX IF NOT EXISTS idx_report_files_report_id ON report_files(report_id)",
             "CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status)",
@@ -231,7 +255,6 @@ def init_db():
                 _ensure_sqlite_column(conn, "reports", column, definition)
             _ensure_sqlite_column(conn, "reporter_devices", "binding_token", "TEXT")
             _ensure_sqlite_column(conn, "reporter_devices", "contact_detail", "TEXT")
-            _ensure_sqlite_column(conn, "reporter_devices", "email", "TEXT")
             _ensure_sqlite_column(conn, "report_files", "content", "BLOB")
             _ensure_sqlite_column(conn, "report_files", "drive_file_id", "TEXT")
             _ensure_sqlite_column(conn, "report_files", "action_id", "INTEGER")
@@ -247,7 +270,6 @@ def init_db():
                 "ALTER TABLE reports ADD COLUMN IF NOT EXISTS archived_by TEXT",
                 "ALTER TABLE reporter_devices ADD COLUMN IF NOT EXISTS binding_token TEXT",
                 "ALTER TABLE reporter_devices ADD COLUMN IF NOT EXISTS contact_detail TEXT",
-                "ALTER TABLE reporter_devices ADD COLUMN IF NOT EXISTS email TEXT",
                 "ALTER TABLE report_files ADD COLUMN IF NOT EXISTS content BYTEA",
                 "ALTER TABLE report_files ADD COLUMN IF NOT EXISTS drive_file_id TEXT",
                 "ALTER TABLE report_files ADD COLUMN IF NOT EXISTS action_id BIGINT",
@@ -255,6 +277,15 @@ def init_db():
                 conn.execute(statement)
         for row in conn.execute("SELECT device_id FROM reporter_devices WHERE binding_token IS NULL OR binding_token = ''"):
             conn.execute("UPDATE reporter_devices SET binding_token = ? WHERE device_id = ?", (secrets.token_urlsafe(24), row["device_id"]))
+        for column, definition in (("first_name", "TEXT"), ("last_name", "TEXT"), ("phone", "TEXT"), ("employee_department", "TEXT"), ("email", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 0"), ("active", "INTEGER NOT NULL DEFAULT 1")):
+            if conn.dialect == "sqlite":
+                _ensure_sqlite_column(conn, "reporter_devices", column, definition)
+            else:
+                conn.execute(f"ALTER TABLE reporter_devices ADD COLUMN IF NOT EXISTS {column} {definition}")
+        conn.execute("""CREATE TABLE IF NOT EXISTS employee_inbox (
+            message_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, author_name TEXT NOT NULL,
+            body TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT,
+            FOREIGN KEY(device_id) REFERENCES reporter_devices(device_id))""")
         for row in conn.execute("SELECT id FROM reports WHERE public_token IS NULL OR public_token = ''"):
             conn.execute("UPDATE reports SET public_token = ? WHERE id = ?", (secrets.token_urlsafe(24), row["id"]))
         # Repair reports submitted by earlier scanner versions that saved the

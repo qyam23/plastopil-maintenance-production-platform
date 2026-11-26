@@ -1,24 +1,29 @@
 import hmac
 import io
+import math
 import os
 import secrets
 import time
-from datetime import timedelta
 from collections import defaultdict, deque
 from functools import wraps
 from pathlib import Path
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, send_file, send_from_directory, session, url_for
+from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.urls import urlsplit
 from src.auth import authenticate, get_user, seed_initial_users
 from src.qrcodes import create_qrcode, get_qrcode, list_qrcodes, make_qr_png
-from src.push_notifications import has_subscription, notify_reporter, push_enabled, save_subscription, vapid_public_key
+from src.push_notifications import has_subscription, notify_device, notify_reporter, push_enabled, save_subscription, vapid_public_key
 from dotenv import load_dotenv
-from src.db import init_db
+from src.db import init_db, connection
+from datetime import datetime, timedelta, timezone
+import json
+import qrcode
 from src.location_resolver import normalize_location_code, resolve_location
 from src.google_drive_storage import download_file as download_drive_file, drive_enabled, upload_file as upload_drive_file
 from src.reporter_devices import get_device, save_device
 from src.reports import add_file, add_message, create_report, get_messages, get_report, get_report_file, list_reports, update_report_workflow
 from src.maintenance import add_action, add_discussion, add_event, archive_report, dashboard_snapshot, get_case_history, list_journal, mark_receipt, receipt_state, restore_report, search_knowledge
+from src.maintenance import manager_activity
 from src.storage import delete_stored, save_upload, validate_upload
 from src.telegram_service import notify
 
@@ -29,7 +34,7 @@ secret_key = os.getenv("SECRET_KEY")
 if not secret_key:
     raise RuntimeError("SECRET_KEY must be set in .env before starting the server")
 app.config["SECRET_KEY"] = secret_key
-app.config.update(PERMANENT_SESSION_LIFETIME=timedelta(days=90), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=bool(os.getenv('RENDER')))
+app.config.update(PERMANENT_SESSION_LIFETIME=timedelta(days=90), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=bool(os.getenv("RENDER")))
 app.config["MAX_CONTENT_LENGTH"] = int(os.getenv("MAX_CONTENT_LENGTH", 52428800))
 init_db()
 seed_initial_users()
@@ -117,6 +122,232 @@ def logout():
 @app.get("/start")
 def start(): return render_template("start.html")
 
+@app.get("/report/sensor-pilot")
+def report_sensor_pilot():
+    with connection() as conn:
+        device = conn.execute("SELECT device_id FROM reporter_devices WHERE binding_token=? AND active=1 AND verified=1",
+                              (binding_token(),)).fetchone()
+    ticket = sensor_pilot_signer().dumps({"device": device["device_id"]}) if device else None
+    report_ticket = request.args.get("ticket", "")[:512]
+    return render_template("sensor_pilot.html", impact_ticket=ticket, report_ticket=report_ticket), 200, {
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"
+    }
+
+def sensor_pilot_signer():
+    return URLSafeTimedSerializer(app.secret_key, salt="sensor-pilot-report-v1")
+
+
+@app.get("/report/sensor-pilot/qr.png")
+def sensor_pilot_qr():
+    png = io.BytesIO()
+    qrcode.make("https://plastopil-maintenance-production-platform.onrender.com/report/sensor-pilot").save(png, format="PNG")
+    png.seek(0)
+    return send_file(png, mimetype="image/png", download_name="plastopil-sensor-pilot-qr.png")
+
+
+@app.post("/api/sensor-pilot/status")
+@rate_limit(120)
+def record_sensor_pilot_status():
+    auth = request.authorization
+    if not auth or auth.type != "bearer" or not auth.token or len(auth.token) > 512:
+        abort(401)
+    try:
+        report_id = sensor_pilot_signer().loads(auth.token, max_age=3600)
+    except BadData:
+        abort(401)
+    if type(report_id) is not int:
+        abort(401)
+    report, _ = get_report(report_id)
+    if not report or report["archived_at"] or report["status"] == "resolved":
+        abort(404)
+    data = request.get_json(silent=True)
+    state = data.get("state") if isinstance(data, dict) else None
+    if state not in ("active", "stopped", "check_pending", "no_response", "impact", "help"):
+        abort(400)
+    fields = ("location_permission", "activity_permission", "notification_permission",
+              "location_fix", "pressure", "altitude", "steps", "temperature", "accelerometer")
+    if any(type(data.get(field)) is not bool for field in fields):
+        abort(400)
+    payload = {"state": state, **{field: data[field] for field in fields}}
+    for field in ("speed", "heading"):
+        if field in data and type(data[field]) is not bool:
+            abort(400)
+        payload[field] = data.get(field, False)
+    with connection() as conn:
+        stamp = datetime.now(timezone.utc)
+        conn.execute("""INSERT INTO sensor_pilot_status (report_id, updated_at, payload) VALUES (?, ?, ?)
+            ON CONFLICT(report_id) DO UPDATE SET updated_at=excluded.updated_at, payload=excluded.payload""",
+            (report_id, stamp.isoformat(), json.dumps(payload)))
+        sample = data.get("sample")
+        if sample is not None:
+            if not isinstance(sample, dict):
+                abort(400)
+            limits = {"latitude": (-90, 90), "longitude": (-180, 180), "accuracy": (0, 25000),
+                      "height": (-12000, 100000), "height_accuracy": (0, 25000), "speed_kmh": (0, 1500),
+                      "heading_deg": (0, 360), "acceleration_g": (0, 128), "temperature_c": (-50, 100)}
+            clean = {}
+            for key, (low, high) in limits.items():
+                value = sample.get(key)
+                if value is not None:
+                    if type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value):
+                        abort(400)
+                    clean[key] = value
+            place = sample.get("place", "")
+            if not isinstance(place, str) or len(place) > 80:
+                abort(400)
+            if place.strip():
+                clean["place"] = place.strip()
+            if clean:
+                conn.execute("""INSERT INTO sensor_pilot_samples (report_id, sample_at, payload)
+                    VALUES (?, ?, ?)""", (report_id, stamp.isoformat(), json.dumps(clean)))
+    return jsonify(ok=True)
+
+
+@app.post("/api/sensor-pilot/impact")
+@rate_limit(120)
+def record_sensor_pilot_impact():
+    auth = request.authorization
+    if not auth or auth.type != "bearer" or not auth.token or len(auth.token) > 512:
+        abort(401)
+    try:
+        ticket = sensor_pilot_signer().loads(auth.token, max_age=30 * 24 * 3600)
+    except BadData:
+        abort(401)
+    if not isinstance(ticket, dict) or not isinstance(ticket.get("device"), str):
+        abort(401)
+    data = request.get_json(silent=True)
+    event_id = data.get("event_id") if isinstance(data, dict) else None
+    if not isinstance(event_id, str) or len(event_id) != 36:
+        abort(400)
+    event_kind = data.get("event_kind", "impact")
+    event_titles = {"impact": "חבטה אפשרית", "help": "בקשת עזרה", "no_response": "בדיקת גג ללא מענה",
+                    "simulated_fall": "הדמיית נפילה"}
+    if not isinstance(event_kind, str) or event_kind not in event_titles:
+        abort(400)
+    title = event_titles[event_kind]
+    report_ticket = data.get("report_ticket")
+    report_id = None
+    if isinstance(report_ticket, str) and len(report_ticket) <= 512:
+        try:
+            candidate = sensor_pilot_signer().loads(report_ticket, max_age=12 * 3600)
+            if type(candidate) is int:
+                report_id = candidate
+        except BadData:
+            pass
+    with connection() as conn:
+        device_id = ticket["device"]
+        device = conn.execute("""SELECT reporter_name FROM reporter_devices
+            WHERE device_id=? AND active=1 AND verified=1""", (device_id,)).fetchone()
+        if not device:
+            abort(403)
+        if report_id is not None and not conn.execute("""SELECT id FROM reports
+            WHERE id=? AND reporter_id=? AND archived_at IS NULL AND status <> 'resolved'""",
+            (report_id, device_id)).fetchone():
+            report_id = None
+        if report_id is None:
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=8)
+            if conn.dialect == "sqlite":
+                cutoff = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+            candidates = conn.execute("""SELECT id FROM reports WHERE reporter_id=?
+                AND archived_at IS NULL AND status <> 'resolved' AND created_at >= ?
+                ORDER BY created_at DESC LIMIT 2""", (device_id, cutoff)).fetchall()
+            if len(candidates) == 1:
+                report_id = candidates[0]["id"]
+        if report_id is None and event_kind != "impact":
+            abort(400)
+        inserted = conn.execute("""INSERT INTO sensor_pilot_impacts (event_id, device_id, report_id, created_at, event_kind)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING""",
+            (event_id, device_id, report_id, datetime.now(timezone.utc).isoformat(), event_kind)).rowcount
+        deliveries = {}
+        if inserted:
+            context = f"קריאה #{report_id}" if report_id else "ללא קריאה משויכת"
+            deliveries[device_id] = (f"זוהתה חבטה אפשרית במכשיר שלך. נא לבדוק שהכול בסדר. {context}."
+                                     if event_kind == "impact" else f"{title} · {context}.")
+            recipient_setting = conn.execute("SELECT phone FROM sensor_pilot_recipient WHERE id=1").fetchone()
+            manager_phone = (recipient_setting["phone"] if recipient_setting else
+                             normalize_pilot_phone(os.getenv("SENSOR_PILOT_MANAGER_PHONE", "")))
+            if manager_phone:
+                devices = conn.execute("""SELECT device_id, phone FROM reporter_devices
+                    WHERE active=1 AND verified=1 AND phone IS NOT NULL""").fetchall()
+                for manager_device in devices:
+                    if normalize_pilot_phone(manager_device["phone"]) == manager_phone:
+                        deliveries[manager_device["device_id"]] = (
+                            f"{title} · {device['reporter_name']}. {context}. נא לבדוק את מצב העובד.")
+            stamp = datetime.now(timezone.utc).isoformat()
+            for recipient, message in deliveries.items():
+                conn.execute("""INSERT INTO employee_inbox (message_id, device_id, author_name, body, created_at)
+                    VALUES (?, ?, ?, ?, ?)""", (secrets.token_urlsafe(18), recipient, "פיילוט פלסטופיל", message, stamp))
+    if event_kind != "simulated_fall":
+        for recipient, message in deliveries.items():
+            notify_device(recipient, f"{title} · פלסטופיל", message, url_for("employee_inbox"), f"pilot-{event_id}")
+    return jsonify(ok=True)
+
+
+def normalize_pilot_phone(value):
+    digits = "".join(character for character in value if character in "0123456789")
+    if digits.startswith("00972"):
+        digits = "0" + digits[5:]
+    elif digits.startswith("972"):
+        digits = "0" + digits[3:]
+    return digits if 9 <= len(digits) <= 15 else ""
+
+
+@app.post("/manage/sensor-pilot/recipient")
+@manager_required
+def save_sensor_pilot_recipient():
+    if not hmac.compare_digest(request.form.get("csrf", ""), session.get("pilot_recipient_csrf", "missing")):
+        abort(403)
+    raw = request.form.get("phone", "").strip()
+    phone = normalize_pilot_phone(raw)
+    with connection() as conn:
+        verified = conn.execute("SELECT phone FROM reporter_devices WHERE active=1 AND verified=1 AND phone IS NOT NULL").fetchall()
+        if raw and (not phone or not any(normalize_pilot_phone(row["phone"]) == phone for row in verified)):
+            flash("המספר צריך להיות רשום במכשיר פעיל ומאושר.", "error")
+        else:
+            conn.execute("""INSERT INTO sensor_pilot_recipient (id, phone) VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET phone=excluded.phone""", (phone,))
+            flash("יעד התראות הפיילוט נשמר.")
+    return redirect(url_for("manage_dashboard"))
+
+
+@app.get("/api/manage/sensor-pilot/impacts")
+@manager_required
+def manage_sensor_pilot_impacts():
+    with connection() as conn:
+        rows = conn.execute("""SELECT i.event_id, i.report_id, i.created_at, i.event_kind, d.reporter_name, d.device_label
+            FROM sensor_pilot_impacts i JOIN reporter_devices d ON d.device_id=i.device_id
+            ORDER BY i.created_at DESC LIMIT 30""").fetchall()
+    return jsonify([dict(row) for row in rows]), 200, {"Cache-Control": "no-store"}
+
+
+@app.get("/api/manage/sensor-pilot")
+@manager_required
+def manage_sensor_pilot_status():
+    with connection() as conn:
+        rows = conn.execute("""SELECT r.id AS report_id, p.updated_at, p.payload, r.reporter_name,
+            r.reporter_device_label, r.created_at FROM reports r LEFT JOIN sensor_pilot_status p ON r.id=p.report_id
+            WHERE r.archived_at IS NULL AND r.status <> 'resolved'
+            ORDER BY r.id DESC LIMIT 100""").fetchall()
+    now = datetime.now(timezone.utc)
+    result = {row["report_id"]: {**(json.loads(row["payload"]) if row["payload"] else {"state": "waiting"}),
+        "updated_at": row["updated_at"], "device_label": row["reporter_device_label"],
+        "reporter_name": row["reporter_name"], "report_url": url_for("manage_report", report_id=row["report_id"]),
+        "samples_url": url_for("manage_sensor_pilot_samples", report_id=row["report_id"]),
+        "stale": bool(row["updated_at"] and (now - datetime.fromisoformat(row["updated_at"])).total_seconds() > 30)}
+        for row in rows}
+    return jsonify(result), 200, {"Cache-Control": "no-store"}
+
+
+@app.get("/api/manage/sensor-pilot/<int:report_id>/samples")
+@manager_required
+def manage_sensor_pilot_samples(report_id):
+    with connection() as conn:
+        rows = conn.execute("""SELECT sample_at, payload FROM sensor_pilot_samples
+            WHERE report_id=? ORDER BY sample_at DESC LIMIT 180""", (report_id,)).fetchall()
+    return jsonify([{"time": row["sample_at"], **json.loads(row["payload"])} for row in rows]), 200, {
+        "Cache-Control": "no-store"
+    }
+
 @app.get("/scan")
 def scan(): return render_template("scan.html")
 
@@ -139,12 +370,15 @@ def reporter_device_save():
     device_id = str(payload.get("device_id", "")).strip(); reporter_name = str(payload.get("reporter_name", "")).strip(); device_label = str(payload.get("device_label", "")).strip(); contact_detail = str(payload.get("contact_detail", "")).strip()
     if not (8 <= len(device_id) <= 80 and 2 <= len(reporter_name) <= 80 and len(device_label) <= 80 and len(contact_detail) <= 120):
         return jsonify({"error": "פרטי המדווח אינם תקינים"}), 400
-    email = str(payload.get('email', '')).strip()
-    if len(email) > 120 or (email and ('@' not in email or any(c.isspace() for c in email))):
-        return jsonify({'error': 'כתובת דוא״ל אינה תקינה'}), 400
-    try: save_device(device_id, reporter_name, device_label, contact_detail, binding_token(), email)
+    profile = {key: str(payload.get(key, "")).strip()[:120] for key in ("first_name", "last_name", "phone", "employee_department", "email")}
+    if any(profile.values()):
+        if not all(profile[key] for key in ("first_name", "last_name", "phone", "employee_department")) or not 8 <= len(''.join(c for c in profile['phone'] if c.isdigit())) <= 15:
+            return jsonify({"error": "יש למלא שם פרטי, משפחה, טלפון ומחלקה"}), 400
+        reporter_name = (profile['first_name'] + ' ' + profile['last_name'])[:80]
+        contact_detail = profile['phone']
+    try: save_device(device_id, reporter_name, device_label, contact_detail, binding_token(), profile if any(profile.values()) else None)
     except PermissionError: return jsonify({"error": "המכשיר משויך להפעלה אחרת. הזינו זיהוי חדש."}), 403
-    return jsonify({"device_id": device_id, "reporter_name": reporter_name, "device_label": device_label, "contact_detail": contact_detail, 'email': email})
+    return jsonify({"device_id": device_id, "reporter_name": reporter_name, "device_label": device_label, "contact_detail": contact_detail, **profile})
 
 
 @app.get("/api/push/config")
@@ -217,7 +451,8 @@ def report_create():
 def report_success(report_id):
     report, _ = get_report(report_id)
     if not report or not report_authorized(report): abort(404)
-    return render_template("report_success.html", report_id=report_id, token=report["public_token"])
+    pilot_token = sensor_pilot_signer().dumps(report_id)
+    return render_template("report_success.html", report_id=report_id, token=report["public_token"], pilot_token=pilot_token), 200, {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
 @app.get("/report/<int:report_id>")
@@ -245,6 +480,69 @@ def reporter_message(report_id):
     return redirect(url_for("report_detail", report_id=report_id, token=report["public_token"]))
 
 
+@app.route("/manage/employees", methods=["GET", "POST"])
+@manager_required
+def manage_employees():
+    if request.method == "POST":
+        if not hmac.compare_digest(request.form.get('csrf',''), session.get('employee_csrf','missing')): abort(403)
+        device = request.form.get("device_id", "")
+        action = request.form.get("action", "")
+        with connection() as conn:
+            if action in {"verify", "revoke", "restore"}:
+                if action == "verify": conn.execute("UPDATE reporter_devices SET verified=1 WHERE device_id=? AND active=1", (device,))
+                else: conn.execute("UPDATE reporter_devices SET active=? WHERE device_id=?", (int(action == "restore"), device))
+            elif action == "message":
+                body = request.form.get("body", "").strip()
+                department = request.form.get("department", "").strip()
+                if not 1 <= len(body) <= 1000: abort(400)
+                if department:
+                    targets = conn.execute("SELECT device_id FROM reporter_devices WHERE active=1 AND verified=1 AND employee_department=?", (department,)).fetchall()
+                else:
+                    targets = conn.execute("SELECT device_id FROM reporter_devices WHERE active=1 AND verified=1 AND device_id=?", (device,)).fetchall()
+                for target in targets:
+                    conn.execute("INSERT INTO employee_inbox (message_id,device_id,author_name,body,created_at) VALUES (?,?,?,?,?)", (secrets.token_urlsafe(18),target['device_id'], session['display_name'],body, datetime.now(timezone.utc).isoformat()))
+            else: abort(400)
+        return redirect(url_for('manage_employees'))
+    with connection() as conn:
+        employees = conn.execute("SELECT device_id,reporter_name,phone,employee_department,email,verified,active FROM reporter_devices ORDER BY reporter_name").fetchall()
+        deliveries = conn.execute("SELECT i.*,d.reporter_name FROM employee_inbox i JOIN reporter_devices d ON d.device_id=i.device_id ORDER BY i.created_at DESC LIMIT 100").fetchall()
+    session.setdefault('employee_csrf', secrets.token_urlsafe(24))
+    return render_template('employees.html', employees=employees, deliveries=deliveries)
+
+
+@app.post('/manage/backup')
+@manager_required
+def backup_reports():
+    if not hmac.compare_digest(request.form.get('csrf',''), session.get('employee_csrf','missing')): abort(403)
+    if not drive_enabled(): abort(503)
+    tables = ('reports','report_messages','maintenance_actions','maintenance_discussion','maintenance_events','case_receipts','employee_inbox')
+    with connection() as conn:
+        snapshot = {table: [dict(row) for row in conn.execute(f'SELECT * FROM {table}').fetchall()] for table in tables}
+        for report in snapshot['reports']: report.pop('public_token', None)
+        snapshot['report_files'] = [dict(row) for row in conn.execute('SELECT id,report_id,original_filename,mime_type,file_size,drive_file_id FROM report_files').fetchall()]
+    upload_drive_file(json.dumps(snapshot, ensure_ascii=False, default=str).encode('utf-8'), 'plastopil-backup-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')+'.json', 'application/json')
+    flash('גיבוי המידע נשמר ב-Google Drive')
+    return redirect(url_for('manage_employees'))
+
+
+@app.get('/employee/inbox')
+def employee_inbox():
+    session.setdefault('employee_csrf', secrets.token_urlsafe(24))
+    with connection() as conn:
+        device = conn.execute("SELECT device_id FROM reporter_devices WHERE binding_token=? AND active=1 AND verified=1", (binding_token(),)).fetchone()
+        if not device: abort(403)
+        messages = conn.execute("SELECT * FROM employee_inbox WHERE device_id=? ORDER BY created_at DESC", (device['device_id'],)).fetchall()
+    return render_template('employee_inbox.html', messages=messages)
+
+
+@app.post('/employee/inbox/read')
+def employee_inbox_read():
+    if not hmac.compare_digest(request.form.get('csrf',''), session.get('employee_csrf','missing')): abort(403)
+    with connection() as conn:
+        conn.execute("UPDATE employee_inbox SET read_at=COALESCE(read_at,?) WHERE message_id=? AND device_id IN (SELECT device_id FROM reporter_devices WHERE binding_token=? AND active=1 AND verified=1)", (datetime.now(timezone.utc).isoformat(),request.form.get('message_id',''),binding_token()))
+    return redirect(url_for('employee_inbox'))
+
+
 @app.get("/manage")
 @staff_required
 def manage_dashboard():
@@ -252,7 +550,15 @@ def manage_dashboard():
     reports = [report for report in reports if not report["archived_at"]]
     if session.get("role") == "technician":
         reports = [report for report in reports if report["assigned_to"] == session.get("display_name")]
-    return render_template("manage.html", reports=reports, active_status=request.args.get("status", "all"))
+    pilot_phone = ""
+    if session.get("role") == "manager":
+        session.setdefault("pilot_recipient_csrf", secrets.token_urlsafe(24))
+        with connection() as conn:
+            recipient = conn.execute("SELECT phone FROM sensor_pilot_recipient WHERE id=1").fetchone()
+        pilot_phone = recipient["phone"] if recipient else normalize_pilot_phone(os.getenv("SENSOR_PILOT_MANAGER_PHONE", ""))
+    activity = manager_activity() if session.get("role") == "manager" else None
+    return render_template("manage.html", reports=reports, active_status=request.args.get("status", "all"),
+                           pilot_phone=pilot_phone, activity=activity)
 
 
 @app.get("/manage/journal")

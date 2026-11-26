@@ -1,8 +1,12 @@
 {% extends 'base.html' %}{% block title %}בחירת דיווח | PLASTOPIL{% endblock %}{% block content %}
-<header><a href="{{ url_for('welcome') }}" class="back">→ חזרה</a><p class="eyebrow">PLASTOPIL</p><h1>איך נוח לדווח?</h1></header>
+<header><a href="{{ url_for('welcome') }}" class="back">→ חזרה</a><p class="eyebrow">PLASTOPIL</p><h1>דיווח תקלה</h1></header>
+{% include 'pwa_install.html' %}
 <section class="choice-grid">
   <a class="choice-card scan" href="{{ url_for('scan') }}"><span class="choice-icon">⌁</span><strong>סריקת מכונה</strong><small>SCAN QR</small></a>
   <a class="choice-card direct" href="{{ url_for('report_new') }}"><span class="choice-icon">✋</span><strong>דיווח ישיר</strong><small>ללא סריקה</small></a>
 </section>
-<a class="button secondary" href="{{ url_for('manage_dashboard') }}">כניסת מנהל / טכנאי</a>
+<a class="button secondary" href="{{ url_for('employee_inbox') }}">הודעות אישיות</a>
+<section>
+  <a class="button secondary" href="{{ url_for('report_sensor_pilot') }}">הרשאות ובדיקת הטלפון</a>
+</section>
 {% endblock %}

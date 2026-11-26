@@ -1,0 +1,53 @@
+{% extends 'base.html' %}
+{% block title %}בדיקת הטלפון | PLASTOPIL{% endblock %}
+{% block content %}
+<header>
+  <a href="{{ url_for('start') }}" class="back">→ חזרה לדיווח תקלות</a>
+  <h1>הרשאות ובדיקת הטלפון</h1>
+  <p>כאשר מפעילים בדיקה מתוך דיווח, קריאות זמינות של מיקום, גובה, מהירות, כיוון ותאוצה נשמרות בהיסטוריית הקריאה כל עוד המסך גלוי.</p>
+  <p>לחצו על ״הפעל בדיקה״ לאישור מיקום. הרשאת מצלמה נדרשת בעת סריקת QR או צילום, והתראות מופעלות בנפרד במכשיר.</p>
+</header>
+<section class="detail-card" id="pwa-sensor-pilot"
+  data-impact-ticket="{{ impact_ticket or '' }}" data-report-ticket="{{ report_ticket }}"
+  data-impact-url="{{ url_for('record_sensor_pilot_impact') }}" data-status-url="{{ url_for('record_sensor_pilot_status') }}">
+  <button type="button" class="button primary" data-start>הפעל בדיקה</button>
+  <button type="button" class="button secondary" data-stop disabled>סיים בדיקה</button>
+  {% if report_ticket %}<button type="button" class="button secondary" data-roof disabled>התחל בדיקת גג</button>{% endif %}
+  <p data-state role="status">הבדיקה טרם הופעלה</p>
+  <dl>
+    <dt>מיקום ודיוק</dt><dd data-location>—</dd>
+    <dt>גובה מהמיקום</dt><dd data-altitude>—</dd>
+    <dt>מהירות תנועה</dt><dd data-speed>—</dd>
+    <dt>כיוון התקדמות</dt><dd data-heading>—</dd>
+    <dt>תאוצה</dt><dd data-motion>—</dd>
+  </dl>
+  <p>לחץ אוויר ומונה צעדים אינם זמינים בדפדפן. אפשר להזין טמפרטורה ממד חיצוני ונקודת ציון ידנית.</p>
+  {% if report_ticket %}
+  <label>חדר או נקודת ציון <input type="text" maxlength="80" data-place placeholder="למשל גג קומה 14"></label>
+  <label>טמפרטורה ממד חיצוני (°C) <input type="number" min="-50" max="100" step="0.1" data-temp></label>
+  <button type="button" class="button secondary" data-mark disabled>שמור נקודת ציון</button>
+  <button type="button" class="button secondary" data-simulate disabled>הדמה נפילה</button>
+  {% endif %}
+  {% if not impact_ticket %}<p>שליחת אירוע חבטה זמינה ממכשיר מדווח שאושר במערכת.</p>{% endif %}
+  <div data-check hidden>
+    <p>האם אתה עדיין על הגג? האם הכול בסדר?</p>
+    <button type="button" data-okay>הכול בסדר</button>
+    <button type="button" data-leave>עזבתי</button>
+    <button type="button" data-help>צריך עזרה</button>
+  </div>
+  <p data-alert role="alert"></p>
+  <button type="button" class="button secondary" data-enable-torch>אפשר פנס בעת חבטה</button>
+  <p data-torch-status role="status">הפנס דורש גישה למצלמה האחורית. תמונות ווידאו אינם נשמרים או נשלחים.</p>
+</section>
+<section id="push-panel" class="detail-card" hidden>
+  <h2>התראות במכשיר</h2>
+  <p id="push-status"></p>
+  <button type="button" id="enable-push" class="button secondary">הפעל התראות</button>
+  <p><a href="{{ url_for('employee_inbox') }}">הודעות אישיות</a></p>
+</section>
+<p><a href="{{ url_for('sensor_pilot_qr') }}">קוד QR לדף הבדיקה</a></p>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/push.js') }}" defer></script>
+<script src="{{ url_for('static', filename='js/sensor-pilot.js') }}" defer></script>
+{% endblock %}

@@ -57,6 +57,26 @@ def dashboard_snapshot():
             "work_today": work_today, "fixed_today": fixed_today, "waiting_parts": waiting}
 
 
+def manager_activity():
+    day, start, end = _day_bounds()
+    with connection() as conn:
+        low, high = _bound(conn, start), _bound(conn, end)
+        messages = conn.execute("""SELECT m.*, r.machine, r.assigned_to
+            FROM report_messages m JOIN reports r ON r.id=m.report_id
+            WHERE r.archived_at IS NULL AND m.created_at >= ? AND m.created_at < ?
+            ORDER BY m.created_at DESC, m.id DESC""", (low, high)).fetchall()
+        queue = conn.execute("""SELECT id, machine, location_code, assigned_to, report_type, created_at
+            FROM reports WHERE archived_at IS NULL AND status <> 'resolved'
+              AND (report_type='safety_near_miss' OR COALESCE(assigned_to, '')='')
+            ORDER BY CASE WHEN report_type='safety_near_miss' THEN 0 ELSE 1 END, created_at, id LIMIT 20""").fetchall()
+        team = conn.execute("""SELECT assigned_to, COUNT(*) AS n FROM reports
+            WHERE archived_at IS NULL AND status <> 'resolved' AND COALESCE(assigned_to, '') <> ''
+            GROUP BY assigned_to ORDER BY n DESC, assigned_to""").fetchall()
+    return {"day": day, "queue": queue, "team": team,
+            "incoming": [row for row in messages if row["author_role"] == "reporter"],
+            "outgoing": [row for row in messages if row["author_role"] != "reporter"]}
+
+
 def add_action(report_id, user, outcome, work_done, parts="", knowledge_note="", root_cause=""):
     if outcome not in OUTCOMES or not work_done.strip():
         raise ValueError("יש לבחור תוצאת טיפול ולתאר את העבודה")
